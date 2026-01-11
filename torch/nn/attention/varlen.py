@@ -119,13 +119,25 @@ def _varlen_attn_fake(
     # For varlen path: logsumexp shape is (num_heads, total_q)
     total_q = query.size(0)
     num_heads = query.size(1)
+
     if torch.version.hip:
-        # ROCm uses batched format: [batch_size, num_heads, max_q]
-        batch_size = cu_seq_q.size(0) - 1
-        logsumexp = torch.empty(
-            (batch_size, num_heads, max_q), dtype=torch.float, device=query.device
-        )
+        # Check if CK backend is available AND selected
+        if (
+            torch.backends.cuda.is_ck_sdpa_available()
+            and torch._C._get_rocm_fa_preferred_backend() == torch._C._ROCmFABackend.Ck
+        ):
+            # CK uses 2D: (num_heads, total_q)
+            logsumexp = torch.empty(
+                (num_heads, total_q), dtype=torch.float, device=query.device
+            )
+        else:
+            # AOTriton uses 3D: (batch_size, num_heads, max_q)
+            batch_size = cu_seq_q.size(0) - 1
+            logsumexp = torch.empty(
+                (batch_size, num_heads, max_q), dtype=torch.float, device=query.device
+            )
     else:
+        # CUDA uses 2D: (num_heads, total_q)
         logsumexp = torch.empty(
             (num_heads, total_q), dtype=torch.float, device=query.device
         )
