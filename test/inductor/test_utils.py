@@ -2,8 +2,7 @@
 
 import unittest
 
-import sympy
-from sympy import Symbol, sympify
+from sympy import Max, Min, Symbol, sympify
 
 import torch
 from torch._inductor.fx_utils import count_flops_fx, countable_fx
@@ -84,7 +83,7 @@ class TestUtils(TestCase):
 
     def testSympySubsIdentityNonComparable(self):
         q0 = Symbol("q0", integer=True, nonnegative=True)
-        expr = sympy.Min(2, sympy.Max(0, Identity(q0)))
+        expr = Min(2, Max(0, Identity(q0)))
         result = sympy_subs(expr, {q0: 0})
         self.assertTrue(result.has(Identity))
 
