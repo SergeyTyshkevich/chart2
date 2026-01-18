@@ -282,6 +282,7 @@ if RUN_CPU:
         BaseTest("test_view_as_complex"),
         BaseTest("test_view_as_real"),
     ]:
+        assert False, "hit test_cpu_cpp_wrapper"
         make_test_case(
             item.name,
             item.device,

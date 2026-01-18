@@ -959,6 +959,7 @@ class TestPatternMatcher(TestPatternMatcherBase):
 
     @reduced_f32_on_and_off()
     def test_linear_binary(self, device="cpu"):
+        assert False, "hit test_mkldnn_pattern_matcher"
         self.device = device
 
         class M(torch.nn.Module):
