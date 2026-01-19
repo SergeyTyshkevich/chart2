@@ -103,6 +103,9 @@ void CUDAAllocatorConfig::parseArgs(const std::string& env) {
     } else if (key == "pinned_reserve_segment_size_mb") {
       i = parsePinnedReserveSegmentSize(tokenizer, i);
       used_native_specific_option = true;
+    } else if (key == "pinned_max_cachesize_mb") {
+      i = parsePinnedMaxCachesize(tokenizer, i);
+      used_native_specific_option = true;
     } else if (key == "graph_capture_record_stream_reuse") {
       i = parseGraphCaptureRecordStreamReuse(tokenizer, i);
       used_native_specific_option = true;
@@ -189,6 +192,23 @@ size_t CUDAAllocatorConfig::parsePinnedReserveSegmentSize(
   TORCH_CHECK_VALUE(
       val2 > 0, "Pinned reserve segment size has to be greater than 0");
   m_pinned_reserve_segment_size_mb = val2;
+  return i;
+}
+
+size_t CUDAAllocatorConfig::parsePinnedMaxCachesize(
+    const c10::CachingAllocator::ConfigTokenizer& tokenizer,
+    size_t i) {
+  tokenizer.checkToken(++i, ":");
+  // Parse as signed integer to allow -1 as sentinel
+  int64_t val = std::stoll(tokenizer[++i]);
+  TORCH_CHECK_VALUE(
+      val >= -1,
+      "pinned_max_cachesize_mb must be -1 (disabled) or >= 0, got ",
+      val);
+  // -1 means disabled (all allocations use power-of-two and caching).
+  // 0 means no caching (all allocations use exact size).
+  // Positive values set the threshold in MB.
+  m_pinned_max_cachesize_mb = val;
   return i;
 }
 

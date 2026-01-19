@@ -164,6 +164,7 @@ struct AllocatorConfigInfo {
   double garbage_collection_threshold;
   size_t max_split_size;
   size_t pinned_num_register_threads;
+  int64_t pinned_max_cachesize_mb;
   bool expandable_segments;
   bool release_lock_on_malloc;
   bool pinned_use_host_register;
