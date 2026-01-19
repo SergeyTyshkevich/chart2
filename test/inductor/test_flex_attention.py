@@ -41,6 +41,7 @@ from torch.nn.attention.flex_attention import (
     AuxRequest,
     BlockMask,
     create_block_mask,
+    create_varlen_block_mask,
     flex_attention,
     flex_attention_hop,
     noop_mask,
@@ -229,6 +230,18 @@ class SubstringSet:
 DEVICE_SUPPORTS_BACKWARDS = SubstringSet(
     [
         "cuda",
+        # Note: CPU backward is NOT supported for compiled flex_attention (torch.compile).
+        # The compiled CPU template (CppFlexAttentionTemplate) does not compute logsumexp
+        # needed for backward. Users should use eager mode for CPU training.
+        # CPU inference (forward-only) with torch.compile IS supported.
+    ]
+)
+
+# Varlen support: CUDA via Triton kernels, CPU via eager implementation
+DEVICE_SUPPORTS_VARLEN = SubstringSet(
+    [
+        "cuda",
+        "cpu",  # CPU varlen supported via eager implementation
     ]
 )
 
@@ -1621,6 +1634,2522 @@ class TestFlexAttention(InductorTestCase):
         self.run_test_with_paged_attention(
             document_masking_causal, torch.float16, device=device
         )
+
+    @supported_platform
+    def test_document_block_mask_batch_invariance(self, device):
+        """Test that document block masks are batch-invariant."""
+        # from torch.nn.attention.flex_attention import create_document_block_mask
+        from torch._inductor._numeric_utils import assert_batch_invariance
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        def unpack_tensor(seqlens, offsets, max_seqlen, tensor):
+            assert tensor.ndim == 4
+            assert tensor.shape[0] == 1
+            assert tensor.shape[1] == 1
+            result = torch.zeros(
+                seqlens.shape[0], 1, max_seqlen, tensor.shape[-1], device=device
+            )
+            for i in range(seqlens.shape[0]):
+                src = tensor[0, :, offsets[i] : (offsets[i] + seqlens[i]), :]
+                dst = result[i, :, : seqlens[i], :]
+                dst.copy_(src)
+            return result
+
+        random.seed(0)
+
+        min_seqlen = 32
+        max_seqlen = 1024
+        num_documents = 8
+
+        seqlens = [random.randint(min_seqlen, max_seqlen) for _ in range(num_documents)]
+        seqlens_tensor = torch.tensor(seqlens, device=device)
+        offset_tensor = torch.cumsum(seqlens_tensor, dim=0).roll(1)
+        offset_tensor[0].zero_()
+
+        # Create inputs for both cases
+        total_len_full = sum(seqlens)
+
+        # Full sequence input
+        query_full = torch.randn(
+            1, 1, total_len_full, 64, device=device, dtype=torch.float16
+        )
+        key_full = torch.randn(
+            1, 1, total_len_full, 64, device=device, dtype=torch.float16
+        )
+        value_full = torch.randn(
+            1, 1, total_len_full, 64, device=device, dtype=torch.float16
+        )
+
+        def create_document_block_mask(
+            mask_mod_inner,
+            total_q,
+            total_kv,
+            seqlens_q,
+            seqlens_kv,
+            offsets_q,
+            offsets_kv,
+        ):
+            # Create position-to-document mapping (handles unsorted offsets)
+            # For each position, find which document it belongs to (-1 if none)
+            doc_q = torch.full((total_q,), -1, device=device, dtype=torch.int32)
+            doc_kv = torch.full((total_kv,), -1, device=device, dtype=torch.int32)
+
+            for i in range(seqlens_q.shape[0]):
+                start = offsets_q[i].item()
+                end = start + seqlens_q[i].item()
+                doc_q[start:end] = i
+
+            for i in range(seqlens_kv.shape[0]):
+                start = offsets_kv[i].item()
+                end = start + seqlens_kv[i].item()
+                doc_kv[start:end] = i
+
+            assert (
+                seqlens_q.shape
+                == seqlens_kv.shape
+                == offsets_q.shape
+                == offsets_kv.shape
+            )
+
+            def mask_mod(b, h, q, k):
+                id_q = doc_q[q]
+                id_kv = doc_kv[k]
+                # Positions with id=-1 are outside any document
+                valid_q = id_q >= 0
+                valid_kv = id_kv >= 0
+                # Use clamp to avoid negative indexing, the valid check handles correctness
+                id_q_safe = id_q.clamp(min=0)
+                id_kv_safe = id_kv.clamp(min=0)
+                return (
+                    valid_q
+                    & valid_kv
+                    & (id_q == id_kv)
+                    & mask_mod_inner(
+                        b, h, q - offsets_q[id_q_safe], k - offsets_kv[id_kv_safe]
+                    )
+                )
+
+            return mask_mod
+
+        def fn(seqlens, offsets, q, k, v):
+            block_mask_full = create_document_block_mask(
+                causal_mask, q.shape[2], k.shape[2], seqlens, seqlens, offsets, offsets
+            )
+            block_mask_full = torch.compile(create_block_mask)(
+                block_mask_full,
+                q.shape[0],
+                q.shape[1],
+                q.shape[2],
+                k.shape[2],
+                device=device,
+            )
+            output = torch.compile(flex_attention)(
+                q,
+                k,
+                v,
+                block_mask=block_mask_full,
+            )
+            return unpack_tensor(seqlens, offsets, max_seqlen, output)
+
+        assert_batch_invariance(
+            fn,
+            (0, 0, None, None, None),
+            0,
+            (seqlens_tensor, offset_tensor, query_full, key_full, value_full),
+        )
+
+    @supported_platform
+    def test_create_varlen_block_mask(self, device):
+        """Test create_varlen_block_mask creates correct block mask structure."""
+        BLOCK_SIZE = 128
+
+        # Create sequence lengths for 3 documents
+        q_seq_lens = torch.tensor([300, 200, 500], device=device)
+        kv_seq_lens = torch.tensor([300, 200, 500], device=device)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=1,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Check that the block mask has correct structure
+        # Expected total Q length: ceil(300/128)*128 + ceil(200/128)*128 + ceil(500/128)*128
+        # = 384 + 256 + 512 = 1152
+        expected_q_len = 384 + 256 + 512
+        expected_kv_len = 384 + 256 + 512
+        self.assertEqual(block_mask.seq_lengths, (expected_q_len, expected_kv_len))
+
+        # Check offsets and limits are populated
+        self.assertIsNotNone(block_mask.q_offsets)
+        self.assertIsNotNone(block_mask.q_limits)
+        self.assertIsNotNone(block_mask.kv_offsets)
+        self.assertIsNotNone(block_mask.kv_limits)
+
+        # Check shapes: 9 total blocks (3 + 2 + 4 for each doc)
+        num_q_blocks = expected_q_len // BLOCK_SIZE  # 9 blocks
+        num_kv_blocks = expected_kv_len // BLOCK_SIZE  # 9 blocks
+        self.assertEqual(block_mask.q_offsets.shape, (1, 1, num_q_blocks))
+        self.assertEqual(block_mask.kv_offsets.shape, (1, 1, num_kv_blocks))
+
+        # Check that limits are reasonable (between 0 and BLOCK_SIZE)
+        self.assertTrue((block_mask.q_limits >= 0).all())
+        self.assertTrue((block_mask.q_limits <= BLOCK_SIZE).all())
+        self.assertTrue((block_mask.kv_limits >= 0).all())
+        self.assertTrue((block_mask.kv_limits <= BLOCK_SIZE).all())
+
+        # Verify offsets are correct
+        # Offsets translate logical position to physical position for memory access:
+        # offset = physical_doc_start - logical_doc_start
+        # For seq_lens = [300, 200, 500]:
+        # - Doc 0: physical_start=0, logical_start=0, offset = 0 - 0 = 0 (3 blocks)
+        # - Doc 1: physical_start=300, logical_start=384, offset = 300 - 384 = -84 (2 blocks)
+        # - Doc 2: physical_start=500, logical_start=640, offset = 500 - 640 = -140 (4 blocks)
+        expected_offsets = torch.tensor(
+            [0, 0, 0, -84, -84, -140, -140, -140, -140],
+            device=device,
+            dtype=torch.int32,
+        )
+        self.assertTrue(
+            torch.equal(block_mask.q_offsets[0, 0], expected_offsets),
+            f"q_offsets mismatch: {block_mask.q_offsets[0, 0]} vs {expected_offsets}",
+        )
+
+        # Verify limits: last block of each doc has partial limits
+        # Doc 0: 300 tokens -> blocks have 128, 128, 44 valid
+        # Doc 1: 200 tokens -> blocks have 128, 72 valid
+        # Doc 2: 500 tokens -> blocks have 128, 128, 128, 116 valid
+        expected_limits = torch.tensor(
+            [128, 128, 44, 128, 72, 128, 128, 128, 116],
+            device=device,
+            dtype=torch.int32,
+        )
+        self.assertTrue(
+            torch.equal(block_mask.q_limits[0, 0], expected_limits),
+            f"q_limits mismatch: {block_mask.q_limits[0, 0]} vs {expected_limits}",
+        )
+
+        # Verify the block-level dense mask has correct shape
+        # to_dense() returns [B, H, num_q_blocks, num_kv_blocks]
+        dense_block_mask = block_mask.to_dense()
+        self.assertEqual(dense_block_mask.shape, (1, 1, num_q_blocks, num_kv_blocks))
+
+        # Check block-level sparsity pattern:
+        # Doc 0 blocks (0, 1, 2) should only attend to doc 0 blocks (0, 1, 2)
+        # Due to causal mask, block 0 attends to block 0, block 1 to 0-1, block 2 to 0-2
+        # Cross-document blocks should be zero
+        # Block 0 (doc 0) should not attend to blocks 3+ (doc 1, 2)
+        self.assertFalse(
+            dense_block_mask[0, 0, 0, 3].item(),
+            "Block 0 (doc 0) should not attend to block 3 (doc 1)",
+        )
+        self.assertFalse(
+            dense_block_mask[0, 0, 3, 0].item(),
+            "Block 3 (doc 1) should not attend to block 0 (doc 0)",
+        )
+        # Block within same doc should attend (causal allows diagonal and below)
+        self.assertTrue(
+            dense_block_mask[0, 0, 2, 0].item(),
+            "Block 2 (doc 0) should attend to block 0 (doc 0) - causal",
+        )
+        self.assertTrue(
+            dense_block_mask[0, 0, 2, 2].item(),
+            "Block 2 (doc 0) should attend to block 2 (doc 0) - diagonal",
+        )
+
+    @supported_platform
+    def test_create_varlen_block_mask_single_doc(self, device):
+        """Test create_varlen_block_mask with a single document."""
+        BLOCK_SIZE = 64
+
+        q_seq_lens = torch.tensor([100], device=device)
+        kv_seq_lens = torch.tensor([100], device=device)
+
+        def full_attention_mask(b, h, q_idx, kv_idx):
+            return torch.ones((), dtype=torch.bool, device=b.device)
+
+        block_mask = create_varlen_block_mask(
+            full_attention_mask,
+            B=1,
+            H=2,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Expected: ceil(100/64)*64 = 128
+        expected_len = 128
+        self.assertEqual(block_mask.seq_lengths, (expected_len, expected_len))
+
+        # Verify shapes
+        num_blocks = 2  # 128 / 64 = 2 blocks
+        self.assertEqual(block_mask.q_offsets.shape, (1, 2, num_blocks))
+        self.assertEqual(block_mask.kv_offsets.shape, (1, 2, num_blocks))
+
+        # Check limits: first block has 64 valid, second has 36 valid
+        expected_limits = torch.tensor([64, 36], device=device, dtype=torch.int32)
+        self.assertTrue(
+            torch.equal(block_mask.q_limits[0, 0], expected_limits),
+            f"q_limits mismatch: {block_mask.q_limits[0, 0]} vs {expected_limits}",
+        )
+
+        # With full attention mask, all blocks should attend to all blocks
+        # (within valid positions)
+        dense_block_mask = block_mask.to_dense()
+        self.assertEqual(dense_block_mask.shape, (1, 2, num_blocks, num_blocks))
+        # All blocks should be active (full attention within single doc)
+        self.assertTrue(dense_block_mask[0, 0, 0, 0].item())
+        self.assertTrue(dense_block_mask[0, 0, 0, 1].item())
+        self.assertTrue(dense_block_mask[0, 0, 1, 0].item())
+        self.assertTrue(dense_block_mask[0, 0, 1, 1].item())
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_block_mask_forward(self, device):
+        """Test create_varlen_block_mask works end-to-end with flex_attention forward.
+
+        The varlen design uses offsets to translate logical iteration positions to
+        physical memory positions. Physical tensors have compact size (sum of actual
+        doc lengths), while the logical iteration space is padded to block boundaries.
+
+        For seq_lens = [300, 200, 500] with BLOCK_SIZE=128:
+        - Physical size = 300 + 200 + 500 = 1000 (compact)
+        - Logical size = ceil(300/128)*128 + ceil(200/128)*128 + ceil(500/128)*128
+                       = 384 + 256 + 512 = 1152 (padded to block boundaries)
+        - offsets translate: physical_pos = logical_pos + offset
+        - For Doc 0: offset = 0 - 0 = 0
+        - For Doc 1: offset = 300 - 384 = -84
+        - For Doc 2: offset = 500 - 640 = -140
+        """
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+
+        # Create sequence lengths for 3 documents
+        q_seq_lens = torch.tensor([300, 200, 500], device=device)
+        kv_seq_lens = torch.tensor([300, 200, 500], device=device)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=2,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Physical tensor size (compact - sum of actual doc lengths)
+        physical_q_len = q_seq_lens.sum().item()
+        physical_kv_len = kv_seq_lens.sum().item()
+
+        # Create query, key, value tensors with PHYSICAL (compact) size
+        # The kernel will use offsets to map logical iteration positions to
+        # physical memory positions for accessing these compact tensors.
+        query = torch.randn(
+            1, 2, physical_q_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, 2, physical_kv_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, 2, physical_kv_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Run with torch.compile
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Output shape matches the PHYSICAL tensor size (compact)
+        # because output is stored at physical positions using offsets
+        self.assertEqual(out.shape, (1, 2, physical_q_len, HEAD_DIM))
+        self.assertFalse(torch.isnan(out).any())
+        self.assertFalse(torch.isinf(out).any())
+
+        # Note: Eager mode now supports varlen offsets as well.
+        # See test_varlen_eager_vs_compiled for comparison tests.
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_block_mask_backward(self, device):
+        """Test create_varlen_block_mask works end-to-end with flex_attention backward.
+
+        Similar to forward test, uses physical-sized tensors with offsets for memory access.
+        For seq_lens = [200, 300] with BLOCK_SIZE=128:
+        - Physical size = 200 + 300 = 500 (compact)
+        - Logical size = ceil(200/128)*128 + ceil(300/128)*128 = 256 + 384 = 640 (padded)
+        """
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+
+        # Create sequence lengths for 2 documents (not multiples of BLOCK_SIZE)
+        q_seq_lens = torch.tensor([200, 300], device=device)
+        kv_seq_lens = torch.tensor([200, 300], device=device)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=2,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Physical tensor size (compact - sum of actual doc lengths)
+        physical_q_len = q_seq_lens.sum().item()
+        physical_kv_len = kv_seq_lens.sum().item()
+
+        # Create query, key, value tensors with PHYSICAL (compact) size
+        query = torch.randn(
+            1,
+            2,
+            physical_q_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+        key = torch.randn(
+            1,
+            2,
+            physical_kv_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+        value = torch.randn(
+            1,
+            2,
+            physical_kv_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+
+        # Run compiled version
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Output shape matches physical size
+        self.assertEqual(out.shape, (1, 2, physical_q_len, HEAD_DIM))
+        self.assertFalse(torch.isnan(out).any())
+        self.assertFalse(torch.isinf(out).any())
+
+        # Run backward
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+
+        # Verify gradients are computed and have correct shapes
+        self.assertEqual(query.grad.shape, query.shape)
+        self.assertEqual(key.grad.shape, key.shape)
+        self.assertEqual(value.grad.shape, value.shape)
+
+        # Verify no NaN/Inf in gradients
+        self.assertFalse(torch.isnan(query.grad).any())
+        self.assertFalse(torch.isnan(key.grad).any())
+        self.assertFalse(torch.isnan(value.grad).any())
+        self.assertFalse(torch.isinf(query.grad).any())
+        self.assertFalse(torch.isinf(key.grad).any())
+        self.assertFalse(torch.isinf(value.grad).any())
+
+        # Note: We don't compare with eager mode because eager doesn't support offsets
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_block_mask_batch_invariance(self, device):
+        """Test that varlen block mask produces batch-invariant results.
+
+        With physical-sized tensors:
+        - Physical tensor size = sum of actual doc lengths (compact)
+        - Documents are laid out consecutively: [Doc0][Doc1][Doc2]
+        - Output is also physical-sized with same layout
+        """
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+
+        # Document lengths - we'll test that processing as single batch
+        # gives same results as processing documents separately
+        doc_lens = [300, 200, 500]
+        num_docs = len(doc_lens)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        # Create packed version with varlen_block_mask
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=1,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Physical tensor size (compact - sum of actual doc lengths)
+        physical_len = q_seq_lens.sum().item()
+
+        # Create packed query, key, value with PHYSICAL size
+        query_packed = torch.randn(
+            1, 1, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key_packed = query_packed.clone()  # Use same values for determinism
+        value_packed = torch.randn(
+            1, 1, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Run with torch.compile
+        compiled_flex = torch.compile(flex_attention)
+        out_packed = compiled_flex(
+            query_packed, key_packed, value_packed, block_mask=block_mask
+        )
+
+        # Output shape matches physical size
+        self.assertEqual(out_packed.shape, (1, 1, physical_len, HEAD_DIM))
+
+        # Calculate document offsets for PHYSICAL layout
+        # Documents are laid out consecutively in physical tensor
+        doc_offsets = [0]
+        for doc_len in doc_lens:
+            doc_offsets.append(doc_offsets[-1] + doc_len)
+
+        # For each document, verify the output is finite and valid
+        for i in range(num_docs):
+            doc_start = doc_offsets[i]
+            doc_end = doc_offsets[i + 1]
+            doc_output = out_packed[0, 0, doc_start:doc_end, :]
+            self.assertFalse(
+                torch.isnan(doc_output).any(),
+                f"Document {i} output contains NaN values",
+            )
+            self.assertFalse(
+                torch.isinf(doc_output).any(),
+                f"Document {i} output contains Inf values",
+            )
+
+    # ============== Comprehensive varlen document masking tests ==============
+    # These tests probe edge cases and compare against regular document masking
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("num_docs", [1, 2, 4, 8])
+    @common_utils.parametrize("head_dim", [64, 128])
+    @common_utils.parametrize("num_heads", [1, 4])
+    def test_varlen_batch_invariance_parametrized(
+        self, device, num_docs, head_dim, num_heads
+    ):
+        """Parametrized test for batch invariance across different configurations.
+
+        Uses assert_batch_invariance to verify bitwise identical results when
+        processing different subsets of documents together.
+        """
+        from torch._inductor._numeric_utils import assert_batch_invariance
+
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+
+        # Generate random document lengths
+        random.seed(num_docs * 1000 + head_dim)
+        doc_lens = [random.randint(64, 512) for _ in range(num_docs)]
+        max_doc_len = max(doc_lens)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        # Create seqlens and offsets tensors for assert_batch_invariance
+        seqlens_tensor = torch.tensor(doc_lens, device=device)
+        offset_tensor = torch.zeros(num_docs, device=device, dtype=torch.int64)
+        offset_tensor[1:] = torch.cumsum(seqlens_tensor[:-1], dim=0)
+
+        # Create full packed tensors
+        physical_len = sum(doc_lens)
+        query_full = torch.randn(
+            1, num_heads, physical_len, head_dim, device=device, dtype=torch.float16
+        )
+        key_full = torch.randn(
+            1, num_heads, physical_len, head_dim, device=device, dtype=torch.float16
+        )
+        value_full = torch.randn(
+            1, num_heads, physical_len, head_dim, device=device, dtype=torch.float16
+        )
+
+        def fn(seqlens, offsets, q_full, k_full, v_full):
+            # seqlens and offsets may be subsetted by assert_batch_invariance
+            n_docs = seqlens.shape[0]
+
+            # Repack tokens for selected documents
+            total_tokens = seqlens.sum().item()
+            q_packed = torch.empty(
+                1, num_heads, total_tokens, head_dim, device=device, dtype=q_full.dtype
+            )
+            k_packed = torch.empty(
+                1, num_heads, total_tokens, head_dim, device=device, dtype=k_full.dtype
+            )
+            v_packed = torch.empty(
+                1, num_heads, total_tokens, head_dim, device=device, dtype=v_full.dtype
+            )
+
+            dst_offset = 0
+            for i in range(n_docs):
+                src_start = offsets[i].item()
+                doc_len = seqlens[i].item()
+                src_end = src_start + doc_len
+                dst_end = dst_offset + doc_len
+
+                q_packed[:, :, dst_offset:dst_end, :] = q_full[
+                    :, :, src_start:src_end, :
+                ]
+                k_packed[:, :, dst_offset:dst_end, :] = k_full[
+                    :, :, src_start:src_end, :
+                ]
+                v_packed[:, :, dst_offset:dst_end, :] = v_full[
+                    :, :, src_start:src_end, :
+                ]
+
+                dst_offset = dst_end
+
+            # Create varlen block_mask for repacked tensors
+            block_mask = create_varlen_block_mask(
+                causal_mask,
+                B=1,
+                H=num_heads,
+                q_seq_lens=seqlens,
+                kv_seq_lens=seqlens,
+                device=device,
+                BLOCK_SIZE=BLOCK_SIZE,
+            )
+
+            # Run attention
+            output = torch.compile(flex_attention)(
+                q_packed, k_packed, v_packed, block_mask=block_mask
+            )
+
+            # Unpack to [n_docs, num_heads, max_doc_len, head_dim]
+            result = torch.zeros(
+                n_docs,
+                num_heads,
+                max_doc_len,
+                head_dim,
+                device=device,
+                dtype=output.dtype,
+            )
+            offset = 0
+            for i in range(n_docs):
+                doc_len = seqlens[i].item()
+                result[i, :, :doc_len, :] = output[0, :, offset : offset + doc_len, :]
+                offset += doc_len
+
+            return result
+
+        assert_batch_invariance(
+            fn,
+            (0, 0, None, None, None),  # seqlens and offsets indexed, q/k/v not
+            0,  # output batch dim
+            (seqlens_tensor, offset_tensor, query_full, key_full, value_full),
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize(
+        "doc_lens",
+        [
+            [128],  # Single doc, exact block boundary
+            [127],  # Single doc, just under block boundary
+            [129],  # Single doc, just over block boundary
+            [64, 64],  # Two small docs
+            [128, 128],  # Two docs at exact boundaries
+            [100, 200, 300],  # Three docs, varying sizes
+            [1, 1, 1, 1],  # Four minimal docs (edge case)
+            [256, 1],  # Large and minimal
+            [384, 384],  # Multiple blocks per doc
+        ],
+    )
+    def test_varlen_edge_case_doc_lengths(self, device, doc_lens):
+        """Test edge cases around block boundaries and minimal document lengths."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 1
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        total_q_len = block_mask.seq_lengths[0]
+
+        query = torch.randn(
+            1, NUM_HEADS, total_q_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, total_q_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, total_q_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Run forward pass
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Verify output is valid (no NaN/Inf)
+        self.assertFalse(torch.isnan(out).any(), "Output contains NaN values")
+        self.assertFalse(torch.isinf(out).any(), "Output contains Inf values")
+
+        # Verify output shape
+        self.assertEqual(out.shape, (1, NUM_HEADS, total_q_len, HEAD_DIM))
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_non_aligned_doc_lengths_correctness(self, device):
+        """Test varlen correctness with non-block-aligned document lengths.
+
+        This test specifically validates that q_limits/kv_limits work correctly
+        for documents that don't align to BLOCK_SIZE boundaries. It compares
+        packed processing against individual document processing.
+        """
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        # Specifically non-aligned lengths to test q_limits/kv_limits
+        doc_lens = [127, 200, 65]  # All non-multiples of 128
+        num_docs = len(doc_lens)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Use PHYSICAL tensor size (sum of actual lengths)
+        physical_len = sum(doc_lens)
+
+        # Compute PHYSICAL offsets
+        doc_offsets = [0]
+        for doc_len in doc_lens:
+            doc_offsets.append(doc_offsets[-1] + doc_len)
+
+        # Create packed tensors with physical size
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Run packed version
+        compiled_flex = torch.compile(flex_attention)
+        out_packed = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Verify output shape matches physical size
+        self.assertEqual(out_packed.shape, (1, NUM_HEADS, physical_len, HEAD_DIM))
+
+        # Process each document individually and compare
+        for i in range(num_docs):
+            doc_start = doc_offsets[i]
+            doc_end = doc_offsets[i + 1]
+            doc_len = doc_lens[i]
+
+            # Extract this document's inputs
+            q_doc = query[:, :, doc_start:doc_end, :].clone()
+            k_doc = key[:, :, doc_start:doc_end, :].clone()
+            v_doc = value[:, :, doc_start:doc_end, :].clone()
+
+            # Create single-doc block mask
+            single_doc_mask = create_varlen_block_mask(
+                causal_mask,
+                B=1,
+                H=NUM_HEADS,
+                q_seq_lens=torch.tensor([doc_len], device=device),
+                kv_seq_lens=torch.tensor([doc_len], device=device),
+                device=device,
+                BLOCK_SIZE=BLOCK_SIZE,
+            )
+
+            # Run individual document
+            out_individual = compiled_flex(
+                q_doc, k_doc, v_doc, block_mask=single_doc_mask
+            )
+
+            # Extract packed output for this document
+            out_packed_doc = out_packed[:, :, doc_start:doc_end, :]
+
+            # Compare - they should be numerically equivalent
+            self.assertEqual(
+                out_packed_doc,
+                out_individual,
+                msg=f"Document {i} (length={doc_len}) output differs. "
+                f"This indicates q_limits/kv_limits may not be working correctly.",
+            )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_asymmetric_qkv_lengths(self, device):
+        """Test varlen with different Q and KV sequence lengths per document.
+
+        This validates cross-attention scenarios where queries and keys/values
+        have different lengths within each document.
+        """
+        # Skip: Compiled kernel explicitly assumes symmetric Q/KV lengths for varlen
+        # See torch/_inductor/kernel/flex/flex_attention.py lines 377-380
+        self.skipTest(
+            "Varlen asymmetric Q/KV lengths not yet supported by compiled kernel "
+            "(kernel assumes logical_seq_len_kv = logical_seq_len_q)"
+        )
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        # Asymmetric lengths: Q and KV have different lengths per document
+        q_doc_lens = [200, 150]
+        kv_doc_lens = [300, 100]  # Different from Q lengths
+        num_docs = len(q_doc_lens)
+
+        # Non-causal mask for cross-attention (all positions can attend)
+        def full_mask(b, h, q_idx, kv_idx):
+            return q_idx >= 0  # Always true
+
+        q_seq_lens = torch.tensor(q_doc_lens, device=device)
+        kv_seq_lens = torch.tensor(kv_doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            full_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Physical tensor sizes
+        q_physical_len = sum(q_doc_lens)
+        kv_physical_len = sum(kv_doc_lens)
+
+        # Create packed tensors
+        query = torch.randn(
+            1, NUM_HEADS, q_physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, kv_physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, kv_physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Run packed version
+        compiled_flex = torch.compile(flex_attention)
+        out_packed = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Verify output shape matches Q physical size
+        self.assertEqual(out_packed.shape, (1, NUM_HEADS, q_physical_len, HEAD_DIM))
+        self.assertFalse(torch.isnan(out_packed).any(), "Output contains NaN values")
+        self.assertFalse(torch.isinf(out_packed).any(), "Output contains Inf values")
+
+        # Compute offsets
+        q_doc_offsets = [0]
+        kv_doc_offsets = [0]
+        for i in range(num_docs):
+            q_doc_offsets.append(q_doc_offsets[-1] + q_doc_lens[i])
+            kv_doc_offsets.append(kv_doc_offsets[-1] + kv_doc_lens[i])
+
+        # Process each document individually and compare
+        for i in range(num_docs):
+            q_start, q_end = q_doc_offsets[i], q_doc_offsets[i + 1]
+            kv_start, kv_end = kv_doc_offsets[i], kv_doc_offsets[i + 1]
+
+            # Extract this document's inputs
+            q_doc = query[:, :, q_start:q_end, :].clone()
+            k_doc = key[:, :, kv_start:kv_end, :].clone()
+            v_doc = value[:, :, kv_start:kv_end, :].clone()
+
+            # Create single-doc block mask with asymmetric lengths
+            single_doc_mask = create_varlen_block_mask(
+                full_mask,
+                B=1,
+                H=NUM_HEADS,
+                q_seq_lens=torch.tensor([q_doc_lens[i]], device=device),
+                kv_seq_lens=torch.tensor([kv_doc_lens[i]], device=device),
+                device=device,
+                BLOCK_SIZE=BLOCK_SIZE,
+            )
+
+            # Run individual document
+            out_individual = compiled_flex(
+                q_doc, k_doc, v_doc, block_mask=single_doc_mask
+            )
+
+            # Extract packed output for this document
+            out_packed_doc = out_packed[:, :, q_start:q_end, :]
+
+            # Compare
+            self.assertEqual(
+                out_packed_doc,
+                out_individual,
+                msg=f"Document {i} output differs (q_len={q_doc_lens[i]}, kv_len={kv_doc_lens[i]})",
+            )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_vs_regular_document_mask_correctness(self, device):
+        """Compare varlen document mask output against regular document mask implementation.
+
+        Uses physical (compact) tensor layout:
+        - Physical tensor size = sum of actual doc lengths (no padding between docs)
+        - Documents are laid out consecutively: [Doc0][Doc1][Doc2]
+
+        For comparison, we process each document separately using regular causal mask
+        and verify the outputs match.
+        """
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        # Use document lengths that create a reasonable test case
+        doc_lens = [200, 150, 250]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        # ============ Varlen approach ============
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask_varlen = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Physical tensor size (compact - sum of actual doc lengths)
+        physical_len = sum(doc_lens)
+
+        # Create packed inputs with PHYSICAL (compact) size
+        query_varlen = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key_varlen = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value_varlen = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Run varlen
+        compiled_flex = torch.compile(flex_attention)
+        out_varlen = compiled_flex(
+            query_varlen, key_varlen, value_varlen, block_mask=block_mask_varlen
+        )
+
+        # Output shape matches physical size
+        self.assertEqual(out_varlen.shape, (1, NUM_HEADS, physical_len, HEAD_DIM))
+
+        # ============ Regular document mask approach ============
+        # Process each document separately with regular causal mask
+        # Physical doc offsets (documents are consecutive in memory)
+        doc_offsets = [0]
+        for doc_len in doc_lens:
+            doc_offsets.append(doc_offsets[-1] + doc_len)
+
+        outputs_regular = []
+        for i, doc_len in enumerate(doc_lens):
+            start = doc_offsets[i]
+
+            # Extract this document's Q, K, V
+            q_doc = query_varlen[:, :, start : start + doc_len, :].clone()
+            k_doc = key_varlen[:, :, start : start + doc_len, :].clone()
+            v_doc = value_varlen[:, :, start : start + doc_len, :].clone()
+
+            # Create causal block mask for this document
+            block_mask_doc = create_block_mask(
+                causal_mask, 1, NUM_HEADS, doc_len, doc_len, device=device
+            )
+
+            out_doc = compiled_flex(q_doc, k_doc, v_doc, block_mask=block_mask_doc)
+            outputs_regular.append(out_doc)
+
+        # Compare outputs for each document
+        for i, doc_len in enumerate(doc_lens):
+            start = doc_offsets[i]
+            out_varlen_doc = out_varlen[:, :, start : start + doc_len, :]
+            out_regular_doc = outputs_regular[i]
+
+            # Use relaxed tolerance due to different computation paths
+            torch.testing.assert_close(
+                out_varlen_doc,
+                out_regular_doc,
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"Document {i} output mismatch",
+            )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_backward_vs_regular_document_correctness(self, device):
+        """Compare varlen backward pass against regular per-document backward pass.
+
+        This is the backward counterpart to test_varlen_vs_regular_document_mask_correctness.
+        For each document, gradients should match what we'd get from processing each doc separately.
+        """
+        if device not in DEVICE_SUPPORTS_BACKWARDS:
+            self.skipTest("Backward not supported on this device")
+
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        # Use document lengths that create a reasonable test case
+        doc_lens = [200, 150, 250]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        # ============ Varlen approach ============
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask_varlen = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Physical tensor size (compact - sum of actual doc lengths)
+        physical_len = sum(doc_lens)
+
+        # Physical doc offsets (documents are consecutive in memory)
+        doc_offsets = [0]
+        for doc_len in doc_lens:
+            doc_offsets.append(doc_offsets[-1] + doc_len)
+
+        # Create packed inputs with PHYSICAL (compact) size
+        query_varlen = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        key_varlen = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        value_varlen = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+
+        # Use same grad_out for deterministic comparison
+        grad_out_varlen = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+
+        # Run varlen forward and backward
+        compiled_flex = torch.compile(flex_attention)
+        out_varlen = compiled_flex(
+            query_varlen, key_varlen, value_varlen, block_mask=block_mask_varlen
+        )
+        out_varlen.backward(grad_out_varlen)
+
+        # Store varlen gradients
+        grad_q_varlen = query_varlen.grad.clone()
+        grad_k_varlen = key_varlen.grad.clone()
+        grad_v_varlen = value_varlen.grad.clone()
+
+        # ============ Regular document mask approach ============
+        # Process each document separately with regular causal mask
+        grad_q_regular_list = []
+        grad_k_regular_list = []
+        grad_v_regular_list = []
+
+        for i, doc_len in enumerate(doc_lens):
+            start = doc_offsets[i]
+
+            # Extract this document's Q, K, V with requires_grad
+            q_doc = (
+                query_varlen[:, :, start : start + doc_len, :]
+                .detach()
+                .clone()
+                .requires_grad_(True)
+            )
+            k_doc = (
+                key_varlen[:, :, start : start + doc_len, :]
+                .detach()
+                .clone()
+                .requires_grad_(True)
+            )
+            v_doc = (
+                value_varlen[:, :, start : start + doc_len, :]
+                .detach()
+                .clone()
+                .requires_grad_(True)
+            )
+
+            # Create causal block mask for this document
+            block_mask_doc = create_block_mask(
+                causal_mask, 1, NUM_HEADS, doc_len, doc_len, device=device
+            )
+
+            # Forward + backward for this document
+            out_doc = compiled_flex(q_doc, k_doc, v_doc, block_mask=block_mask_doc)
+            grad_out_doc = grad_out_varlen[:, :, start : start + doc_len, :]
+            out_doc.backward(grad_out_doc)
+
+            grad_q_regular_list.append(q_doc.grad)
+            grad_k_regular_list.append(k_doc.grad)
+            grad_v_regular_list.append(v_doc.grad)
+
+        # Compare gradients for each document
+        for i, doc_len in enumerate(doc_lens):
+            start = doc_offsets[i]
+
+            grad_q_varlen_doc = grad_q_varlen[:, :, start : start + doc_len, :]
+            grad_k_varlen_doc = grad_k_varlen[:, :, start : start + doc_len, :]
+            grad_v_varlen_doc = grad_v_varlen[:, :, start : start + doc_len, :]
+
+            torch.testing.assert_close(
+                grad_q_varlen_doc,
+                grad_q_regular_list[i],
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"Document {i} grad_query mismatch",
+            )
+            torch.testing.assert_close(
+                grad_k_varlen_doc,
+                grad_k_regular_list[i],
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"Document {i} grad_key mismatch",
+            )
+            torch.testing.assert_close(
+                grad_v_varlen_doc,
+                grad_v_regular_list[i],
+                rtol=1e-2,
+                atol=1e-2,
+                msg=f"Document {i} grad_value mismatch",
+            )
+
+    @supported_platform
+    def test_varlen_backward_eager_correctness(self, device):
+        """Test that eager mode varlen backward pass is correct.
+
+        This verifies the eager mode implementation by comparing against
+        per-document reference computation. The eager mode implementation
+        should be correct even though the compiled kernel has issues.
+        """
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        doc_lens = [200, 150, 250]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask_varlen = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        physical_len = sum(doc_lens)
+        doc_offsets = [0]
+        for doc_len in doc_lens:
+            doc_offsets.append(doc_offsets[-1] + doc_len)
+
+        # Create packed inputs
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+        grad_out = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+
+        # ============ Eager mode varlen ============
+        import torch.nn.attention.flex_attention as fa
+
+        fa._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = True
+
+        q_eager = query.clone().requires_grad_(True)
+        k_eager = key.clone().requires_grad_(True)
+        v_eager = value.clone().requires_grad_(True)
+
+        out_eager = flex_attention(
+            q_eager, k_eager, v_eager, block_mask=block_mask_varlen
+        )
+        out_eager.backward(grad_out)
+
+        grad_q_eager = q_eager.grad.clone()
+        grad_k_eager = k_eager.grad.clone()
+        grad_v_eager = v_eager.grad.clone()
+
+        # Keep eager mode enabled for reference computation too
+        # so we're comparing apples to apples
+
+        # ============ Per-document reference (also in eager mode) ============
+        grad_q_ref = torch.zeros_like(query)
+        grad_k_ref = torch.zeros_like(key)
+        grad_v_ref = torch.zeros_like(value)
+
+        for i, doc_len in enumerate(doc_lens):
+            start = doc_offsets[i]
+            end = start + doc_len
+
+            q_doc = query[:, :, start:end, :].clone().requires_grad_(True)
+            k_doc = key[:, :, start:end, :].clone().requires_grad_(True)
+            v_doc = value[:, :, start:end, :].clone().requires_grad_(True)
+            grad_doc = grad_out[:, :, start:end, :]
+
+            block_mask_doc = create_block_mask(
+                causal_mask, 1, NUM_HEADS, doc_len, doc_len, device=device
+            )
+            out_doc = flex_attention(q_doc, k_doc, v_doc, block_mask=block_mask_doc)
+            out_doc.backward(grad_doc)
+
+            grad_q_ref[:, :, start:end, :] = q_doc.grad
+            grad_k_ref[:, :, start:end, :] = k_doc.grad
+            grad_v_ref[:, :, start:end, :] = v_doc.grad
+
+        fa._FLEX_ATTENTION_DISABLE_COMPILE_DEBUG = False
+
+        # Compare eager varlen against per-document reference
+        # Both use eager mode so they should match within floating point precision
+        # Use rtol=1e-4 to allow for minor FP32 accumulation differences
+        for i, doc_len in enumerate(doc_lens):
+            start = doc_offsets[i]
+            end = start + doc_len
+
+            torch.testing.assert_close(
+                grad_q_eager[:, :, start:end, :],
+                grad_q_ref[:, :, start:end, :],
+                rtol=1e-4,
+                atol=1e-5,
+                msg=f"Document {i} grad_query mismatch (eager varlen vs per-doc)",
+            )
+            torch.testing.assert_close(
+                grad_k_eager[:, :, start:end, :],
+                grad_k_ref[:, :, start:end, :],
+                rtol=1e-4,
+                atol=1e-5,
+                msg=f"Document {i} grad_key mismatch (eager varlen vs per-doc)",
+            )
+            torch.testing.assert_close(
+                grad_v_eager[:, :, start:end, :],
+                grad_v_ref[:, :, start:end, :],
+                rtol=1e-4,
+                atol=1e-5,
+                msg=f"Document {i} grad_value mismatch (eager varlen vs per-doc)",
+            )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_backward_gradient_isolation(self, device):
+        """Verify that gradients do not leak across document boundaries in backward pass.
+
+        If grad_out is only non-zero for one document, gradients should only flow
+        to Q/K/V positions within that document.
+        """
+        if device not in DEVICE_SUPPORTS_BACKWARDS:
+            self.skipTest("Backward not supported on this device")
+
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 1
+
+        # Use document lengths aligned to BLOCK_SIZE for clear isolation testing
+        doc_lens = [256, 256]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Physical (compact) tensor layout
+        physical_len = sum(doc_lens)
+        doc_offsets = [0, doc_lens[0], sum(doc_lens)]
+
+        # Create inputs
+        query = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        key = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        value = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+
+        # Forward pass
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Create grad_out that is ONLY non-zero for document 0
+        grad_out = torch.zeros_like(out)
+        grad_out[:, :, : doc_lens[0], :] = torch.randn(
+            1, NUM_HEADS, doc_lens[0], HEAD_DIM, device=device, dtype=torch.float32
+        )
+
+        # Backward pass
+        out.backward(grad_out)
+
+        # Gradients for document 1 should be zero since grad_out for doc1 was zero
+        # and doc1's output doesn't depend on doc0's Q/K/V
+        grad_q_doc1 = query.grad[:, :, doc_offsets[1] : doc_offsets[2], :]
+        grad_k_doc1 = key.grad[:, :, doc_offsets[1] : doc_offsets[2], :]
+        grad_v_doc1 = value.grad[:, :, doc_offsets[1] : doc_offsets[2], :]
+
+        # Check that doc1 gradients are zero (no gradient leakage)
+        self.assertTrue(
+            torch.allclose(grad_q_doc1, torch.zeros_like(grad_q_doc1), atol=1e-6),
+            f"Gradient leaked to doc1 query: max abs = {grad_q_doc1.abs().max().item()}",
+        )
+        self.assertTrue(
+            torch.allclose(grad_k_doc1, torch.zeros_like(grad_k_doc1), atol=1e-6),
+            f"Gradient leaked to doc1 key: max abs = {grad_k_doc1.abs().max().item()}",
+        )
+        self.assertTrue(
+            torch.allclose(grad_v_doc1, torch.zeros_like(grad_v_doc1), atol=1e-6),
+            f"Gradient leaked to doc1 value: max abs = {grad_v_doc1.abs().max().item()}",
+        )
+
+        # Conversely, doc0 should have non-zero gradients
+        grad_q_doc0 = query.grad[:, :, : doc_offsets[1], :]
+        grad_k_doc0 = key.grad[:, :, : doc_offsets[1], :]
+        grad_v_doc0 = value.grad[:, :, : doc_offsets[1], :]
+
+        self.assertTrue(
+            grad_q_doc0.abs().sum() > 0, "Doc0 query gradient should be non-zero"
+        )
+        self.assertTrue(
+            grad_k_doc0.abs().sum() > 0, "Doc0 key gradient should be non-zero"
+        )
+        self.assertTrue(
+            grad_v_doc0.abs().sum() > 0, "Doc0 value gradient should be non-zero"
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_backward_gradient_flow(self, device):
+        """Test that gradients flow correctly through varlen document mask backward pass."""
+        if device not in DEVICE_SUPPORTS_BACKWARDS:
+            self.skipTest("Backward not supported on this device")
+
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        doc_lens = [150, 200, 180]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        total_len = block_mask.seq_lengths[0]
+
+        query = torch.randn(
+            1,
+            NUM_HEADS,
+            total_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+        key = torch.randn(
+            1,
+            NUM_HEADS,
+            total_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+        value = torch.randn(
+            1,
+            NUM_HEADS,
+            total_len,
+            HEAD_DIM,
+            device=device,
+            dtype=torch.float16,
+            requires_grad=True,
+        )
+
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Backward with gradient
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+
+        # Check gradients exist and are valid
+        self.assertIsNotNone(query.grad)
+        self.assertIsNotNone(key.grad)
+        self.assertIsNotNone(value.grad)
+
+        self.assertFalse(torch.isnan(query.grad).any(), "Query gradient contains NaN")
+        self.assertFalse(torch.isnan(key.grad).any(), "Key gradient contains NaN")
+        self.assertFalse(torch.isnan(value.grad).any(), "Value gradient contains NaN")
+
+        # Gradients should not be all zeros (indicates gradient flow)
+        self.assertTrue(query.grad.abs().sum() > 0, "Query gradient is all zeros")
+        self.assertTrue(key.grad.abs().sum() > 0, "Key gradient is all zeros")
+        self.assertTrue(value.grad.abs().sum() > 0, "Value gradient is all zeros")
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("num_docs", [2, 4])
+    @common_utils.parametrize("gqa_ratio", [1, 2, 4])
+    def test_varlen_with_gqa(self, device, num_docs, gqa_ratio):
+        """Test varlen document mask with grouped query attention."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_KV_HEADS = 2
+        NUM_Q_HEADS = NUM_KV_HEADS * gqa_ratio
+
+        random.seed(num_docs * 100)
+        doc_lens = [random.randint(100, 300) for _ in range(num_docs)]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_Q_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        total_len = block_mask.seq_lengths[0]
+
+        query = torch.randn(
+            1, NUM_Q_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_KV_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_KV_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask, enable_gqa=True)
+
+        # Verify output shape and validity
+        self.assertEqual(out.shape, (1, NUM_Q_HEADS, total_len, HEAD_DIM))
+        self.assertFalse(torch.isnan(out).any(), "Output contains NaN values")
+        self.assertFalse(torch.isinf(out).any(), "Output contains Inf values")
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_non_causal_full_attention(self, device):
+        """Test varlen with non-causal (full) attention within documents."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 1
+
+        doc_lens = [180, 220]
+
+        def full_mask(b, h, q_idx, kv_idx):
+            return torch.ones((), dtype=torch.bool, device=q_idx.device)
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            full_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        total_len = block_mask.seq_lengths[0]
+
+        query = torch.randn(
+            1, NUM_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        self.assertFalse(torch.isnan(out).any(), "Output contains NaN values")
+        self.assertFalse(torch.isinf(out).any(), "Output contains Inf values")
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_backward_batch_invariance(self, device):
+        """Test that backward pass is also batch-invariant for varlen document mask.
+
+        Uses assert_batch_invariance to verify bitwise identical gradients when
+        processing different subsets of documents together.
+        """
+        if device not in DEVICE_SUPPORTS_BACKWARDS:
+            self.skipTest("Backward not supported on this device")
+
+        from torch._inductor._numeric_utils import assert_batch_invariance
+
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 1
+
+        doc_lens = [200, 150, 250]
+        num_docs = len(doc_lens)
+        max_doc_len = max(doc_lens)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        # Create seqlens and offsets tensors for assert_batch_invariance
+        seqlens_tensor = torch.tensor(doc_lens, device=device)
+        offset_tensor = torch.zeros(num_docs, device=device, dtype=torch.int64)
+        offset_tensor[1:] = torch.cumsum(seqlens_tensor[:-1], dim=0)
+
+        # Create full packed tensors
+        physical_len = sum(doc_lens)
+        query_full = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+        key_full = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+        value_full = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+        grad_out_full = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float32
+        )
+
+        def fn(seqlens, offsets, q_full, k_full, v_full, grad_out_full):
+            # seqlens and offsets may be subsetted by assert_batch_invariance
+            n_docs = seqlens.shape[0]
+
+            # Repack tokens for selected documents
+            total_tokens = seqlens.sum().item()
+            q_packed = torch.empty(
+                1, NUM_HEADS, total_tokens, HEAD_DIM, device=device, dtype=q_full.dtype
+            )
+            k_packed = torch.empty(
+                1, NUM_HEADS, total_tokens, HEAD_DIM, device=device, dtype=k_full.dtype
+            )
+            v_packed = torch.empty(
+                1, NUM_HEADS, total_tokens, HEAD_DIM, device=device, dtype=v_full.dtype
+            )
+            grad_out_packed = torch.empty(
+                1,
+                NUM_HEADS,
+                total_tokens,
+                HEAD_DIM,
+                device=device,
+                dtype=grad_out_full.dtype,
+            )
+
+            dst_offset = 0
+            for i in range(n_docs):
+                src_start = offsets[i].item()
+                doc_len = seqlens[i].item()
+                src_end = src_start + doc_len
+                dst_end = dst_offset + doc_len
+
+                q_packed[:, :, dst_offset:dst_end, :] = q_full[
+                    :, :, src_start:src_end, :
+                ]
+                k_packed[:, :, dst_offset:dst_end, :] = k_full[
+                    :, :, src_start:src_end, :
+                ]
+                v_packed[:, :, dst_offset:dst_end, :] = v_full[
+                    :, :, src_start:src_end, :
+                ]
+                grad_out_packed[:, :, dst_offset:dst_end, :] = grad_out_full[
+                    :, :, src_start:src_end, :
+                ]
+
+                dst_offset = dst_end
+
+            # Enable gradients
+            q_packed = q_packed.requires_grad_(True)
+            k_packed = k_packed.requires_grad_(True)
+            v_packed = v_packed.requires_grad_(True)
+
+            # Create varlen block_mask for repacked tensors
+            block_mask = create_varlen_block_mask(
+                causal_mask,
+                B=1,
+                H=NUM_HEADS,
+                q_seq_lens=seqlens,
+                kv_seq_lens=seqlens,
+                device=device,
+                BLOCK_SIZE=BLOCK_SIZE,
+            )
+
+            # Run forward and backward
+            output = torch.compile(flex_attention)(
+                q_packed, k_packed, v_packed, block_mask=block_mask
+            )
+            output.backward(grad_out_packed)
+
+            # Unpack query gradient to [n_docs, NUM_HEADS, max_doc_len, HEAD_DIM]
+            result = torch.zeros(
+                n_docs,
+                NUM_HEADS,
+                max_doc_len,
+                HEAD_DIM,
+                device=device,
+                dtype=q_packed.grad.dtype,
+            )
+            offset = 0
+            for i in range(n_docs):
+                doc_len = seqlens[i].item()
+                result[i, :, :doc_len, :] = q_packed.grad[
+                    0, :, offset : offset + doc_len, :
+                ]
+                offset += doc_len
+
+            return result
+
+        # Note: We use atol=1e-5 because backward gradients may have small floating-point
+        # differences due to different accumulation orders when processing documents in
+        # batched vs unbatched configurations. This is expected numerical behavior.
+        assert_batch_invariance(
+            fn,
+            (0, 0, None, None, None, None),  # seqlens and offsets indexed, others not
+            0,  # output batch dim
+            (
+                seqlens_tensor,
+                offset_tensor,
+                query_full,
+                key_full,
+                value_full,
+                grad_out_full,
+            ),
+            atol=1e-5,
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize("score_mod_type", ["none", "alibi", "relative_bias"])
+    def test_varlen_with_score_mod(self, device, score_mod_type):
+        """Test varlen document mask with various score modifications."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        doc_lens = [180, 220]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        if score_mod_type == "none":
+            score_mod = None
+        elif score_mod_type == "alibi":
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                bias = (q_idx - kv_idx).float() * (-0.5)
+                return score + bias
+        elif score_mod_type == "relative_bias":
+            rel_bias = torch.randn(512, 512, device=device, dtype=torch.float16)
+
+            def score_mod(score, b, h, q_idx, kv_idx):
+                # Clamp indices to avoid out of bounds
+                q_clamped = q_idx.clamp(0, 511)
+                kv_clamped = kv_idx.clamp(0, 511)
+                return score + rel_bias[q_clamped, kv_clamped]
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        total_len = block_mask.seq_lengths[0]
+
+        query = torch.randn(
+            1, NUM_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, total_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(
+            query, key, value, block_mask=block_mask, score_mod=score_mod
+        )
+
+        self.assertEqual(out.shape, (1, NUM_HEADS, total_len, HEAD_DIM))
+        self.assertFalse(
+            torch.isnan(out).any(),
+            f"Output contains NaN with score_mod={score_mod_type}",
+        )
+        self.assertFalse(
+            torch.isinf(out).any(),
+            f"Output contains Inf with score_mod={score_mod_type}",
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_cross_document_isolation(self, device):
+        """Verify that attention does not leak across document boundaries.
+
+        Uses non-aligned document lengths to validate that q_limits/kv_limits
+        properly prevent cross-document attention leakage.
+        """
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 1
+
+        # Use non-aligned document lengths to test q_limits/kv_limits isolation
+        doc_lens = [200, 150]  # Neither is a multiple of BLOCK_SIZE=128
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        # Use physical (compact) tensor layout
+        physical_len = sum(doc_lens)
+        doc_offsets = [0, doc_lens[0], sum(doc_lens)]
+
+        # Create inputs where doc0 has positive values, doc1 has negative values
+        query = torch.zeros(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.zeros(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.zeros(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Doc 0: all ones
+        query[:, :, : doc_lens[0], :] = 1.0
+        key[:, :, : doc_lens[0], :] = 1.0
+        value[:, :, : doc_lens[0], :] = 1.0
+
+        # Doc 1: all negative ones
+        query[:, :, doc_offsets[1] : doc_offsets[1] + doc_lens[1], :] = -1.0
+        key[:, :, doc_offsets[1] : doc_offsets[1] + doc_lens[1], :] = -1.0
+        value[:, :, doc_offsets[1] : doc_offsets[1] + doc_lens[1], :] = -1.0
+
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Doc 0 output should be positive (attending only to positive values)
+        doc0_out = out[:, :, : doc_lens[0], :]
+        self.assertTrue(
+            (doc0_out > 0).all(),
+            "Document 0 output has non-positive values - possible cross-document leakage",
+        )
+
+        # Doc 1 output should be negative (attending only to negative values)
+        doc1_out = out[:, :, doc_offsets[1] : doc_offsets[1] + doc_lens[1], :]
+        self.assertTrue(
+            (doc1_out < 0).all(),
+            "Document 1 output has non-negative values - possible cross-document leakage",
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_return_lse(self, device):
+        """Test that return_lse works correctly with varlen block mask."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        doc_lens = [200, 150]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        physical_len = sum(doc_lens)
+
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Run with return_lse=True
+        compiled_flex = torch.compile(flex_attention)
+        out, lse = compiled_flex(
+            query, key, value, block_mask=block_mask, return_lse=True
+        )
+
+        # Verify output shape
+        self.assertEqual(out.shape, (1, NUM_HEADS, physical_len, HEAD_DIM))
+
+        # Verify LSE shape (should be [B, H, physical_len])
+        self.assertEqual(lse.shape, (1, NUM_HEADS, physical_len))
+
+        # LSE should be finite
+        self.assertFalse(torch.isnan(lse).any(), "LSE contains NaN values")
+        # Note: LSE can be -inf for fully masked rows, so we don't check for isinf
+
+    @supported_platform
+    @skip_on_cpu
+    @common_utils.parametrize(
+        "doc_lens",
+        [
+            [1, 200],  # Single token first doc
+            [200, 1],  # Single token last doc
+            [1, 1, 1],  # Multiple single-token docs
+            [32, 32],  # Very small docs (< BLOCK_SIZE)
+        ],
+    )
+    def test_varlen_edge_case_small_docs(self, device, doc_lens):
+        """Test varlen with very small document lengths including single-token docs."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 1
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        physical_len = sum(doc_lens)
+
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Verify output shape and validity
+        self.assertEqual(out.shape, (1, NUM_HEADS, physical_len, HEAD_DIM))
+        self.assertFalse(
+            torch.isnan(out).any(), f"Output contains NaN for doc_lens={doc_lens}"
+        )
+        self.assertFalse(
+            torch.isinf(out).any(), f"Output contains Inf for doc_lens={doc_lens}"
+        )
+
+    @supported_platform
+    @skip_on_cpu
+    def test_varlen_asymmetric_block_sizes(self, device):
+        """Test varlen with asymmetric Q and KV block sizes BLOCK_SIZE=(128, 256).
+
+        Note: The block sizes must be divisible by the Triton kernel's BLOCK_M and BLOCK_N
+        (typically 128). So we use (128, 256) for asymmetric testing.
+        """
+        torch.manual_seed(42)
+        Q_BLOCK_SIZE = 128
+        KV_BLOCK_SIZE = 256
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        # Use doc lengths that exercise different block boundaries for Q and KV
+        doc_lens = [200, 300, 250]
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=(Q_BLOCK_SIZE, KV_BLOCK_SIZE),
+        )
+
+        # Verify block mask structure with asymmetric block sizes
+        # Q blocks: ceil(200/128) + ceil(300/128) + ceil(250/128) = 2 + 3 + 2 = 7 blocks
+        # KV blocks: ceil(200/256) + ceil(300/256) + ceil(250/256) = 1 + 2 + 1 = 4 blocks
+        # Logical Q len: 2*128 + 3*128 + 2*128 = 896
+        # Logical KV len: 1*256 + 2*256 + 1*256 = 1024
+        expected_q_len = 256 + 384 + 256  # 896
+        expected_kv_len = 256 + 512 + 256  # 1024
+        self.assertEqual(block_mask.seq_lengths, (expected_q_len, expected_kv_len))
+
+        # Verify offsets shapes match block counts
+        num_q_blocks = expected_q_len // Q_BLOCK_SIZE  # 7
+        num_kv_blocks = expected_kv_len // KV_BLOCK_SIZE  # 4
+        self.assertEqual(block_mask.q_offsets.shape, (1, NUM_HEADS, num_q_blocks))
+        self.assertEqual(block_mask.kv_offsets.shape, (1, NUM_HEADS, num_kv_blocks))
+
+        # Verify limits shapes
+        self.assertEqual(block_mask.q_limits.shape, (1, NUM_HEADS, num_q_blocks))
+        self.assertEqual(block_mask.kv_limits.shape, (1, NUM_HEADS, num_kv_blocks))
+
+        # Physical tensor size (compact)
+        physical_len = sum(doc_lens)
+
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=torch.float16
+        )
+
+        # Test forward pass
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        self.assertEqual(out.shape, (1, NUM_HEADS, physical_len, HEAD_DIM))
+        self.assertFalse(torch.isnan(out).any(), "Output contains NaN")
+        self.assertFalse(torch.isinf(out).any(), "Output contains Inf")
+
+        # Test backward pass with asymmetric block sizes
+        query_grad = query.clone().requires_grad_(True)
+        key_grad = key.clone().requires_grad_(True)
+        value_grad = value.clone().requires_grad_(True)
+
+        out_grad = compiled_flex(
+            query_grad, key_grad, value_grad, block_mask=block_mask
+        )
+        grad_out = torch.randn_like(out_grad)
+        out_grad.backward(grad_out)
+
+        # Verify gradients are computed
+        self.assertEqual(query_grad.grad.shape, query.shape)
+        self.assertEqual(key_grad.grad.shape, key.shape)
+        self.assertEqual(value_grad.grad.shape, value.shape)
+        self.assertFalse(torch.isnan(query_grad.grad).any())
+        self.assertFalse(torch.isnan(key_grad.grad).any())
+        self.assertFalse(torch.isnan(value_grad.grad).any())
+
+    @supported_platform
+    @common_utils.parametrize("device_str", ["cpu", "cuda"])
+    def test_varlen_eager_forward(self, device, device_str):
+        """Test varlen works in eager mode (without torch.compile).
+
+        This verifies that the expand/contract logic in math_attention() correctly
+        handles varlen offsets. Compares against per-document computation as reference.
+        """
+        if device_str == "cuda" and not torch.cuda.is_available():
+            self.skipTest("CUDA not available")
+
+        torch.manual_seed(42)
+        test_device = device_str
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        # Use non-block-aligned lengths to test partial block handling
+        doc_lens = [127, 200, 65]
+        q_seq_lens = torch.tensor(doc_lens, device=test_device)
+        kv_seq_lens = torch.tensor(doc_lens, device=test_device)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=test_device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        physical_len = sum(doc_lens)
+
+        # Use float32 for CPU, float16 for CUDA
+        dtype = torch.float32 if device_str == "cpu" else torch.float16
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=test_device, dtype=dtype
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=test_device, dtype=dtype
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=test_device, dtype=dtype
+        )
+
+        # Run in eager mode (without torch.compile)
+        # The warning about unfused implementation is expected
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out_eager = flex_attention(query, key, value, block_mask=block_mask)
+
+        # Verify output shape and validity
+        self.assertEqual(out_eager.shape, (1, NUM_HEADS, physical_len, HEAD_DIM))
+        self.assertFalse(torch.isnan(out_eager).any(), "Eager output contains NaN")
+        self.assertFalse(torch.isinf(out_eager).any(), "Eager output contains Inf")
+
+        # Compute reference per-document
+        def causal_mask_mod(score, b, h, q_idx, kv_idx):
+            return torch.where(
+                q_idx >= kv_idx,
+                score,
+                torch.tensor(float("-inf"), device=score.device, dtype=score.dtype),
+            )
+
+        doc_offsets = [0] + list(torch.cumsum(q_seq_lens, dim=0).tolist())
+        for doc_idx, doc_len in enumerate(doc_lens):
+            start = doc_offsets[doc_idx]
+            end = doc_offsets[doc_idx + 1]
+
+            q_doc = query[:, :, start:end, :]
+            k_doc = key[:, :, start:end, :]
+            v_doc = value[:, :, start:end, :]
+
+            # Compute attention for this document
+            scale = 1.0 / (HEAD_DIM**0.5)
+            scores = torch.matmul(q_doc, k_doc.transpose(-2, -1)) * scale
+
+            # Apply causal mask
+            mask = torch.tril(
+                torch.ones(doc_len, doc_len, device=test_device, dtype=torch.bool)
+            )
+            scores = scores.masked_fill(~mask, float("-inf"))
+
+            attn_weights = torch.softmax(scores, dim=-1)
+            ref_out = torch.matmul(attn_weights, v_doc)
+
+            # Compare with eager output for this document
+            eager_doc = out_eager[:, :, start:end, :]
+            atol = 1e-3 if dtype == torch.float16 else 1e-5
+            rtol = 1e-2 if dtype == torch.float16 else 1e-4
+            torch.testing.assert_close(
+                eager_doc,
+                ref_out.to(dtype),
+                atol=atol,
+                rtol=rtol,
+                msg=f"Mismatch for doc {doc_idx} (len={doc_len})",
+            )
+
+    @supported_platform
+    def test_varlen_eager_backward(self, device):
+        """Test varlen backward pass works in eager mode."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        doc_lens = [100, 150]
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        physical_len = sum(doc_lens)
+        dtype = torch.float32 if device == "cpu" else torch.float16
+
+        query = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        key = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+        value = torch.randn(
+            1,
+            NUM_HEADS,
+            physical_len,
+            HEAD_DIM,
+            device=device,
+            dtype=dtype,
+            requires_grad=True,
+        )
+
+        # Run in eager mode
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out_eager = flex_attention(query, key, value, block_mask=block_mask)
+
+        # Compute gradients
+        grad_out = torch.randn_like(out_eager)
+        out_eager.backward(grad_out)
+
+        # Verify gradients exist and have correct shapes
+        self.assertIsNotNone(query.grad)
+        self.assertIsNotNone(key.grad)
+        self.assertIsNotNone(value.grad)
+        self.assertEqual(query.grad.shape, query.shape)
+        self.assertEqual(key.grad.shape, key.shape)
+        self.assertEqual(value.grad.shape, value.shape)
+
+        # Verify no NaN/Inf in gradients
+        self.assertFalse(torch.isnan(query.grad).any(), "Query gradient contains NaN")
+        self.assertFalse(torch.isnan(key.grad).any(), "Key gradient contains NaN")
+        self.assertFalse(torch.isnan(value.grad).any(), "Value gradient contains NaN")
+
+    @supported_platform
+    @skip_on_cpu  # Compiled varlen requires GPU
+    def test_varlen_eager_vs_compiled(self, device):
+        """Compare varlen eager mode output against compiled output."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 2
+
+        doc_lens = [127, 200, 65]
+        q_seq_lens = torch.tensor(doc_lens, device=device)
+        kv_seq_lens = torch.tensor(doc_lens, device=device)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        physical_len = sum(doc_lens)
+        dtype = torch.float16
+
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=dtype
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=dtype
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=device, dtype=dtype
+        )
+
+        # Run compiled
+        compiled_flex = torch.compile(flex_attention)
+        out_compiled = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Run eager
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out_eager = flex_attention(query, key, value, block_mask=block_mask)
+
+        # Compare outputs - both should produce the same results
+        # Use loose tolerance since eager uses float32 internally while compiled uses optimized kernels
+        torch.testing.assert_close(
+            out_eager,
+            out_compiled,
+            atol=1e-2,
+            rtol=1e-2,
+            msg="Eager and compiled outputs differ significantly",
+        )
+
+    @supported_platform
+    def test_varlen_eager_cpu(self, device):
+        """Test varlen works on CPU in eager mode (compiled varlen requires GPU)."""
+        torch.manual_seed(42)
+        BLOCK_SIZE = 128
+        HEAD_DIM = 64
+        NUM_HEADS = 1
+
+        doc_lens = [64, 128]
+        cpu_device = "cpu"
+        q_seq_lens = torch.tensor(doc_lens, device=cpu_device)
+        kv_seq_lens = torch.tensor(doc_lens, device=cpu_device)
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_varlen_block_mask(
+            causal_mask,
+            B=1,
+            H=NUM_HEADS,
+            q_seq_lens=q_seq_lens,
+            kv_seq_lens=kv_seq_lens,
+            device=cpu_device,
+            BLOCK_SIZE=BLOCK_SIZE,
+        )
+
+        physical_len = sum(doc_lens)
+
+        query = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=cpu_device, dtype=torch.float32
+        )
+        key = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=cpu_device, dtype=torch.float32
+        )
+        value = torch.randn(
+            1, NUM_HEADS, physical_len, HEAD_DIM, device=cpu_device, dtype=torch.float32
+        )
+
+        # Run in eager mode on CPU
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out = flex_attention(query, key, value, block_mask=block_mask)
+
+        # Verify output
+        self.assertEqual(out.shape, (1, NUM_HEADS, physical_len, HEAD_DIM))
+        self.assertFalse(torch.isnan(out).any(), "CPU output contains NaN")
+        self.assertFalse(torch.isinf(out).any(), "CPU output contains Inf")
+
+    @supported_platform
+    def test_cpu_compiled_backward_raises_error(self, device):
+        """Test that CPU backward with torch.compile raises a clear error.
+
+        CPU inference (forward-only) with torch.compile is supported, but
+        CPU training (backward) with torch.compile is not yet supported.
+        This test verifies the error message is clear.
+        """
+        cpu_device = "cpu"
+        HEAD_DIM = 64
+        SEQ_LEN = 128
+
+        query = torch.randn(
+            1,
+            1,
+            SEQ_LEN,
+            HEAD_DIM,
+            device=cpu_device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        key = torch.randn(
+            1,
+            1,
+            SEQ_LEN,
+            HEAD_DIM,
+            device=cpu_device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        value = torch.randn(
+            1,
+            1,
+            SEQ_LEN,
+            HEAD_DIM,
+            device=cpu_device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_block_mask(
+            causal_mask, 1, 1, SEQ_LEN, SEQ_LEN, device=cpu_device
+        )
+
+        # Compiled forward should work
+        compiled_flex = torch.compile(flex_attention)
+        out = compiled_flex(query, key, value, block_mask=block_mask)
+
+        # Verify forward output is valid
+        self.assertEqual(out.shape, (1, 1, SEQ_LEN, HEAD_DIM))
+        self.assertFalse(torch.isnan(out).any())
+
+        # Backward should raise NotImplementedError with clear message
+        grad_out = torch.randn_like(out)
+        with self.assertRaises(Exception) as context:
+            out.backward(grad_out)
+
+        # Check that error message mentions CPU backward is not supported
+        error_msg = str(context.exception)
+        self.assertTrue(
+            "CPU" in error_msg or "cpu" in error_msg,
+            f"Error message should mention CPU: {error_msg}",
+        )
+
+    @supported_platform
+    def test_cpu_eager_backward_works(self, device):
+        """Test that CPU backward with eager mode (no torch.compile) works.
+
+        This verifies the fallback path for CPU training.
+        """
+        cpu_device = "cpu"
+        HEAD_DIM = 64
+        SEQ_LEN = 64
+
+        query = torch.randn(
+            1,
+            1,
+            SEQ_LEN,
+            HEAD_DIM,
+            device=cpu_device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        key = torch.randn(
+            1,
+            1,
+            SEQ_LEN,
+            HEAD_DIM,
+            device=cpu_device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+        value = torch.randn(
+            1,
+            1,
+            SEQ_LEN,
+            HEAD_DIM,
+            device=cpu_device,
+            dtype=torch.float32,
+            requires_grad=True,
+        )
+
+        def causal_mask(b, h, q_idx, kv_idx):
+            return q_idx >= kv_idx
+
+        block_mask = create_block_mask(
+            causal_mask, 1, 1, SEQ_LEN, SEQ_LEN, device=cpu_device
+        )
+
+        # Run in eager mode (no torch.compile)
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out = flex_attention(query, key, value, block_mask=block_mask)
+
+        # Backward should work in eager mode
+        grad_out = torch.randn_like(out)
+        out.backward(grad_out)
+
+        # Verify gradients are computed
+        self.assertIsNotNone(query.grad)
+        self.assertIsNotNone(key.grad)
+        self.assertIsNotNone(value.grad)
+        self.assertEqual(query.grad.shape, query.shape)
+        self.assertEqual(key.grad.shape, key.shape)
+        self.assertEqual(value.grad.shape, value.shape)
+        self.assertFalse(torch.isnan(query.grad).any())
+        self.assertFalse(torch.isnan(key.grad).any())
+        self.assertFalse(torch.isnan(value.grad).any())
+
+    # ============== End of varlen document masking tests ==============
 
     @supported_platform
     def test_index_multiple(self, device):

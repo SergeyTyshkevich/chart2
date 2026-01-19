@@ -68,6 +68,81 @@ def _sanitize_kernel_options_for_triton(
     return sanitized, backend
 
 
+def _setup_varlen_offsets(
+    q_offsets,
+    kv_offsets,
+    q_limits,
+    kv_limits,
+    seq_len_q: Expr,
+    seq_len_kv: Expr,
+    block_mask_q_length: Expr,
+    block_mask_kv_length: Expr,
+    device: torch.device,
+    kernel_options: dict[str, Any],
+):
+    """Setup variable-length offsets and logical sequence lengths.
+
+    For varlen attention, we need to handle offsets/limits for each sequence and
+    compute logical sequence lengths (the padded iteration space).
+
+    Returns tuple of:
+        (q_offsets, kv_offsets, q_limits, kv_limits,
+         logical_seq_len_q, logical_seq_len_kv,
+         logical_q_len_buf, logical_kv_len_buf)
+    """
+    has_offsets = q_offsets is not None and kv_offsets is not None
+    kernel_options.setdefault("HAS_OFFSETS", has_offsets)
+
+    if not has_offsets:
+        q_offsets, kv_offsets = (
+            empty(0, device=device, dtype=torch.int32) for _ in range(2)
+        )
+        q_limits, kv_limits = (
+            empty(0, device=device, dtype=torch.int32) for _ in range(2)
+        )
+        # For non-varlen, logical = physical sequence length
+        logical_seq_len_q = seq_len_q
+        logical_seq_len_kv = seq_len_kv
+    else:
+        # For varlen, use the logical sequence lengths from the block_mask
+        # These are set by create_varlen_block_mask and represent the padded iteration space
+        logical_seq_len_q = block_mask_q_length
+        logical_seq_len_kv = block_mask_kv_length
+
+    # Create scalar tensor inputs for logical lengths (only used when HAS_OFFSETS=true)
+    # These are loaded at runtime to avoid constexpr recompilation for each unique length
+    if has_offsets:
+        logical_q_len_buf = V.graph.add_tensor_constant(
+            torch.tensor(
+                [V.graph.sizevars.guard_int(logical_seq_len_q)],
+                dtype=torch.int64,
+                device=device,
+            )
+        )
+        logical_kv_len_buf = V.graph.add_tensor_constant(
+            torch.tensor(
+                [V.graph.sizevars.guard_int(logical_seq_len_kv)],
+                dtype=torch.int64,
+                device=device,
+            )
+        )
+    else:
+        # Placeholder tensors for non-varlen case (not used in template)
+        logical_q_len_buf = empty(0, device=device, dtype=torch.int64)
+        logical_kv_len_buf = empty(0, device=device, dtype=torch.int64)
+
+    return (
+        q_offsets,
+        kv_offsets,
+        q_limits,
+        kv_limits,
+        logical_seq_len_q,
+        logical_seq_len_kv,
+        logical_q_len_buf,
+        logical_kv_len_buf,
+    )
+
+
 @SymbolicGridFn
 def flex_attention_grid(batch_size, q_heads, num_queries, d_model, meta, *, cdiv):
     """How is this kernel parallelized?
@@ -143,8 +218,8 @@ def flex_attention(
         )
 
     (
-        _,  # q_length
-        _,  # kv_length
+        block_mask_q_length,
+        block_mask_kv_length,
         kv_num_blocks,
         kv_indices,
         full_kv_num_blocks,
@@ -153,6 +228,10 @@ def flex_attention(
         q_indices,
         full_q_num_blocks,
         full_q_indices,
+        kv_offsets,
+        kv_limits,
+        q_offsets,
+        q_limits,
         SPARSE_Q_BLOCK_SIZE,
         SPARSE_KV_BLOCK_SIZE,
         mask_graph,
@@ -214,14 +293,22 @@ def flex_attention(
         sympy.Ne(query.get_size()[1], key.get_size()[1]),
     )
 
-    can_use_decode = _use_flex_decoding(
-        query, kv_indices, value, kernel_options, enable_gqa
+    # Check if varlen offsets are present - flex decoding doesn't support this yet
+    has_varlen_offsets = kv_offsets is not None and q_offsets is not None
+
+    can_use_decode = (
+        _use_flex_decoding(query, kv_indices, value, kernel_options, enable_gqa)
+        and not has_varlen_offsets
     )
     use_decode = (backend == "TRITON_DECODE") or (backend == "AUTO" and can_use_decode)
 
     if backend == "TRITON_DECODE" and not can_use_decode:
+        reason = ""
+        if has_varlen_offsets:
+            reason = "Varlen block masks (created with create_varlen_block_mask) are not supported with flex_decoding. "
         raise RuntimeError(
-            "BACKEND='TRITON_DECODE' was specified but flex_decoding cannot be used for this input. "
+            f"BACKEND='TRITON_DECODE' was specified but flex_decoding cannot be used for this input. "
+            f"{reason}"
             "flex_decoding is only available for short sequence lengths with specific configurations."
         )
 
@@ -251,6 +338,10 @@ def flex_attention(
         q_indices,
         full_q_num_blocks,
         full_q_indices,
+        kv_offsets,
+        kv_limits,
+        q_offsets,
+        q_limits,
     ) = maybe_realize(
         [
             query,
@@ -264,15 +355,22 @@ def flex_attention(
             q_indices,
             full_q_num_blocks,
             full_q_indices,
+            kv_offsets,
+            kv_limits,
+            q_offsets,
+            q_limits,
         ]
     )
 
-    if _use_flex_flash_attention(
-        subgraph,
-        mask_graph,
-        kernel_options,
-        num_score_mod_placeholders=len(placeholder_inps),
-        backend=backend,
+    if (
+        _use_flex_flash_attention(
+            subgraph,
+            mask_graph,
+            kernel_options,
+            num_score_mod_placeholders=len(placeholder_inps),
+            backend=backend,
+        )
+        and not has_varlen_offsets
     ):
         return create_flex_flash_attention_kernel(
             query,
@@ -360,6 +458,29 @@ def flex_attention(
             empty(0, device=query.get_device()) for _ in range(2)
         )
 
+    # Setup variable-length offsets and logical sequence lengths
+    (
+        q_offsets,
+        kv_offsets,
+        q_limits,
+        kv_limits,
+        logical_seq_len_q,
+        logical_seq_len_kv,
+        logical_q_len_buf,
+        logical_kv_len_buf,
+    ) = _setup_varlen_offsets(
+        q_offsets,
+        kv_offsets,
+        q_limits,
+        kv_limits,
+        seq_len_q,
+        seq_len_kv,
+        block_mask_q_length,
+        block_mask_kv_length,
+        query.get_device(),
+        kernel_options,
+    )
+
     set_head_dim_values(kernel_options, qk_head_dim, v_head_dim, V.graph.sizevars)
 
     choices: list[Any] = []
@@ -441,6 +562,12 @@ def flex_attention(
                 kv_indices,
                 full_kv_num_blocks,
                 full_kv_indices,
+                q_offsets,
+                kv_offsets,
+                q_limits,
+                kv_limits,
+                logical_q_len_buf,
+                logical_kv_len_buf,
             ],
             layout=layout,
             subgraphs=[
@@ -451,7 +578,9 @@ def flex_attention(
                 logsumexp,
                 max_scores,
             ],
-            call_sizes=query.get_size(),
+            # Use logical sequence length for grid calculation
+            # For varlen, this is the padded iteration space, not physical tensor size
+            call_sizes=[Bq, Hq, logical_seq_len_q, qk_head_dim],
             **cur_kernel_options,
         )
         if error is not None and len(configs) == 1:
@@ -467,6 +596,12 @@ def flex_attention(
             kv_indices,
             full_kv_num_blocks,
             full_kv_indices,
+            q_offsets,
+            kv_offsets,
+            q_limits,
+            kv_limits,
+            logical_q_len_buf,
+            logical_kv_len_buf,
         ]
         + list(score_mod_other_buffers)
         + list(mask_mod_other_buffers)
@@ -476,6 +611,7 @@ def flex_attention(
         6: create_indices_fake,
         7: create_num_blocks_fake_generator(full_kv_indices),
         8: create_indices_fake,
+        # q_offsets and kv_offsets at indices 9 and 10 don't need special generators
     }
 
     out = autotune_select_algorithm(
@@ -625,9 +761,20 @@ def flex_attention_backward(*args, **kwargs):
         score_mod_other_buffers,
         mask_mod_other_buffers,
     ) = args
+
+    # CPU backward is not yet supported in compiled mode
+    # The CPU forward template doesn't compute logsumexp needed for backward
+    # Users should use eager mode for CPU training
+    if query.get_device().type == "cpu":
+        raise NotImplementedError(
+            "torch.compile backward for flex_attention on CPU is not yet supported. "
+            "For CPU training, disable torch.compile or use eager mode. "
+            "CPU inference (forward-only) with torch.compile is supported."
+        )
+
     (
-        _,  # q_length
-        _,  # kv_length
+        block_mask_q_length,
+        block_mask_kv_length,
         kv_num_blocks,
         kv_indices,
         full_kv_num_blocks,
@@ -636,6 +783,10 @@ def flex_attention_backward(*args, **kwargs):
         q_indices,
         full_q_num_blocks,
         full_q_indices,
+        kv_offsets,
+        kv_limits,
+        q_offsets,
+        q_limits,
         SPARSE_Q_BLOCK_SIZE,
         SPARSE_KV_BLOCK_SIZE,
         mask_graph,
@@ -655,6 +806,10 @@ def flex_attention_backward(*args, **kwargs):
         q_indices,
         full_q_num_blocks,
         full_q_indices,
+        kv_offsets,
+        kv_limits,
+        q_offsets,
+        q_limits,
     ) = maybe_realize(
         [
             query,
@@ -670,6 +825,10 @@ def flex_attention_backward(*args, **kwargs):
             q_indices,
             full_q_num_blocks,
             full_q_indices,
+            kv_offsets,
+            kv_limits,
+            q_offsets,
+            q_limits,
         ]
     )
 
@@ -838,6 +997,29 @@ def flex_attention_backward(*args, **kwargs):
             empty(0, device=query.get_device()) for _ in range(4)
         )
 
+    # Setup variable-length offsets and logical sequence lengths
+    (
+        q_offsets,
+        kv_offsets,
+        q_limits,
+        kv_limits,
+        logical_seq_len_q,
+        logical_seq_len_kv,
+        logical_q_len_buf,
+        logical_kv_len_buf,
+    ) = _setup_varlen_offsets(
+        q_offsets,
+        kv_offsets,
+        q_limits,
+        kv_limits,
+        seq_len_q,
+        seq_len_kv,
+        block_mask_q_length,
+        block_mask_kv_length,
+        query.get_device(),
+        kernel_options,
+    )
+
     set_head_dim_values(kernel_options, qk_head_dim, v_head_dim, V.graph.sizevars)
 
     SPARSE_Q_BLOCK_SIZE = V.graph.sizevars.guard_int(SPARSE_Q_BLOCK_SIZE)
@@ -917,6 +1099,12 @@ def flex_attention_backward(*args, **kwargs):
                 full_kv_indices,
                 full_q_num_blocks,
                 full_q_indices,
+                q_offsets,
+                kv_offsets,
+                q_limits,
+                kv_limits,
+                logical_q_len_buf,
+                logical_kv_len_buf,
             ],
             layout=layout_broadcasted_k,  # We use store_output only for grad_key
             subgraphs=[
@@ -930,7 +1118,16 @@ def flex_attention_backward(*args, **kwargs):
                 broadcasted_grad_value,
                 *joint_outputs.mutated_grads,
             ],
-            call_sizes=query.get_size() + key.get_size()[1:3],
+            # Use logical sequence lengths for grid calculation
+            # For varlen, this is the padded iteration space, not physical tensor size
+            call_sizes=[
+                Bq,
+                Hq,
+                logical_seq_len_q,
+                qk_head_dim,
+                Hkv,
+                logical_seq_len_kv,
+            ],
             **cur_kernel_options,
         )
     inputs_for_autotuning = (
@@ -951,6 +1148,12 @@ def flex_attention_backward(*args, **kwargs):
             full_kv_indices,
             full_q_num_blocks,
             full_q_indices,
+            q_offsets,
+            kv_offsets,
+            q_limits,
+            kv_limits,
+            logical_q_len_buf,
+            logical_kv_len_buf,
         ]
         + list(score_mod_other_buffers)
         + list(mask_mod_other_buffers)
@@ -965,6 +1168,8 @@ def flex_attention_backward(*args, **kwargs):
         13: create_indices_fake,
         14: create_num_blocks_fake_generator(full_q_indices),  # full_q_num_blocks
         15: create_indices_fake,
+        # q_offsets, kv_offsets, q_limits, kv_limits at indices 16-19 don't need special generators
+        # logical_q_len_buf, logical_kv_len_buf at indices 20-21 don't need special generators
     }
 
     broadcasted_grad_key = autotune_select_algorithm(
