@@ -17,6 +17,9 @@ VarlenShape = namedtuple(
     "VarlenShape", ["batch_size", "max_seq_len", "embed_dim", "num_heads"]
 )
 
+if torch.version.hip and torch.backends.cuda.is_ck_sdpa_available():
+    torch.backends.cuda.preferred_rocm_fa_library("ck")
+
 
 class OpLoggingMode(TorchDispatchMode):
     """Logging mode that captures all dispatched operations"""
